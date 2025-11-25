@@ -1,0 +1,7 @@
+pre-commit:
+  parallel: true
+  commands:
+    biome_format:
+      run: ./node_modules/@biomejs/cli-darwin-arm64/biome format --write ./src
+      pass_filenames: false
+      stage_fixed: true
