@@ -4,8 +4,10 @@ import path from 'node:path';
 import process from 'node:process';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
+import pc from 'picocolors';
 import { discoverRailsSchemaFiles, generateTypespecFromRailsSchema } from '../index.js';
 import type { GenerationResult, TypespecDocument } from '../src/parsers/schemaParser.js';
+import { loadConfig } from '../src/config/loader.js';
 
 type CliArguments = {
   projectRoot: string;
@@ -58,6 +60,8 @@ function flattenDocuments(
 }
 
 async function main(): Promise<void> {
+  const config = await loadConfig(process.cwd());
+
   const argv = (await yargs(hideBin(process.argv))
     .scriptName('rails-typespec-generator')
     .usage('$0 [projectRoot] [options]')
@@ -69,23 +73,25 @@ async function main(): Promise<void> {
           .positional('projectRoot', {
             describe: 'Root directory of the Rails application',
             type: 'string',
-            default: '.'
+            default: config.projectRoot ?? '.'
           })
           .option('schema', {
             alias: 's',
             type: 'array',
-            describe: 'Explicit schema.rb file(s) to process instead of automatic discovery'
+            describe: 'Explicit schema.rb file(s) to process instead of automatic discovery',
+            default: config.schema
           })
           .option('output', {
             alias: 'o',
             type: 'string',
             describe: 'Directory where generated TypeSpec files should be written',
-            default: './typespec'
+            default: config.output ?? './typespec'
           })
           .option('namespace', {
             alias: 'n',
             type: 'string',
-            describe: 'Optional TypeSpec namespace declaration'
+            describe: 'Optional TypeSpec namespace declaration',
+            default: config.namespace
           })
           .option('dry-run', {
             alias: 'd',
@@ -118,11 +124,11 @@ async function main(): Promise<void> {
     )
     .help()
     .strict()
-    .parse()) as CliArguments;
+    .parse()) as unknown as CliArguments;
 
   const projectRoot = path.resolve(process.cwd(), argv.projectRoot);
   if (!(await pathExists(projectRoot))) {
-    console.error(`Project root not found: ${argv.projectRoot}`);
+    console.error(pc.red(`Error: Project root not found: ${argv.projectRoot}`));
     process.exitCode = 1;
     return;
   }
@@ -138,7 +144,7 @@ async function main(): Promise<void> {
     if (await pathExists(candidate)) {
       resolvedExplicitSchemas.push(path.resolve(candidate));
     } else {
-      console.warn(`warning: Skipping missing schema file: ${schemaEntry}`);
+      console.warn(pc.yellow(`Warning: Skipping missing schema file: ${schemaEntry}`));
     }
   }
 
@@ -147,21 +153,27 @@ async function main(): Promise<void> {
     : await discoverRailsSchemaFiles(projectRoot);
 
   if (!schemaFiles.length) {
-    console.error('No Rails schema files were found. Provide --schema to specify files manually.');
+    console.error(pc.red('Error: No Rails schema files were found. Provide --schema to specify files manually.'));
     process.exitCode = 1;
     return;
   }
+
+  console.log(pc.blue(`Found ${schemaFiles.length} schema file(s)...`));
 
   const aggregatedResults: AggregatedResult[] = [];
   const aggregatedDiagnostics: AggregatedDiagnostics = { warnings: [], errors: [] };
 
   for (const schemaFile of schemaFiles) {
+    const relativeSchema = formatRelativeSchemaPath(schemaFile, projectRoot);
+    if (argv.verbose) {
+      console.log(pc.dim(`Processing ${relativeSchema}...`));
+    }
+
     try {
       const schemaContent = await fs.readFile(schemaFile, 'utf8');
       const result = generateTypespecFromRailsSchema(schemaContent, {
         namespace: argv.namespace
       });
-      const relativeSchema = formatRelativeSchemaPath(schemaFile, projectRoot);
 
       aggregatedResults.push({ schemaFile, relativeSchema, result });
 
@@ -174,22 +186,24 @@ async function main(): Promise<void> {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       aggregatedDiagnostics.errors.push(
-        `[${formatRelativeSchemaPath(schemaFile, projectRoot)}] ${message}`
+        `[${relativeSchema}] ${message}`
       );
     }
   }
 
-  if (argv.verbose) {
+  if (aggregatedDiagnostics.warnings.length > 0) {
+    console.warn(pc.yellow('\nWarnings:'));
     for (const warning of aggregatedDiagnostics.warnings) {
-      console.warn(`warning: ${warning}`);
-    }
-    for (const error of aggregatedDiagnostics.errors) {
-      console.error(`error: ${error}`);
+      console.warn(pc.yellow(`  - ${warning}`));
     }
   }
 
-  if (aggregatedDiagnostics.errors.length) {
-    console.error('Generation aborted due to parser errors.');
+  if (aggregatedDiagnostics.errors.length > 0) {
+    console.error(pc.red('\nErrors:'));
+    for (const error of aggregatedDiagnostics.errors) {
+      console.error(pc.red(`  - ${error}`));
+    }
+    console.error(pc.red('\nGeneration aborted due to parser errors.'));
     process.exitCode = 1;
     return;
   }
@@ -197,18 +211,23 @@ async function main(): Promise<void> {
   const outputs = flattenDocuments(aggregatedResults);
 
   if (!outputs.length) {
-    console.warn('No tables or enums were detected in the discovered schema files.');
+    console.warn(pc.yellow('Warning: No tables or enums were detected in the discovered schema files.'));
     return;
   }
 
   if (argv.dryRun) {
+    console.log(pc.green(`\nDry run: Generated ${outputs.length} definition(s)\n`));
     for (const { relativeSchema, document } of outputs) {
-      console.log(`\n// Schema: ${relativeSchema}\n// File: ${document.name}\n${document.content}`);
+      console.log(pc.cyan(`// Schema: ${relativeSchema}`));
+      console.log(pc.cyan(`// File: ${document.name}`));
+      console.log(document.content);
     }
     return;
   }
 
   const outputRoot = path.resolve(process.cwd(), argv.output);
+  let writtenCount = 0;
+  let skippedCount = 0;
 
   for (const { schemaFile, document, relativeSchema } of outputs) {
     const schemaDirRelative = path.relative(projectRoot, path.dirname(schemaFile));
@@ -219,23 +238,30 @@ async function main(): Promise<void> {
     const outputPath = path.join(targetDir, document.name);
     try {
       await fs.writeFile(outputPath, document.content, { flag: argv.force ? 'w' : 'wx' });
+      writtenCount++;
       if (argv.verbose) {
-        console.log(`Wrote ${outputPath}`);
+        console.log(pc.green(`Wrote ${outputPath}`));
       }
     } catch (error) {
       const nodeError = error as NodeJS.ErrnoException;
       if (nodeError?.code === 'EEXIST') {
-        console.error(`File already exists: ${outputPath}. Use --force to overwrite.`);
+        console.error(pc.yellow(`Skipped existing file: ${outputPath} (Use --force to overwrite)`));
+        skippedCount++;
       } else {
         const message = nodeError?.message ?? String(error);
-        console.error(`Failed to write ${outputPath} (from ${relativeSchema}): ${message}`);
+        console.error(pc.red(`Failed to write ${outputPath} (from ${relativeSchema}): ${message}`));
+        process.exitCode = 1;
       }
-      process.exitCode = 1;
     }
+  }
+
+  console.log(pc.green(`\nSuccess: Generated ${writtenCount} file(s)`));
+  if (skippedCount > 0) {
+    console.log(pc.yellow(`Skipped ${skippedCount} existing file(s)`));
   }
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(pc.red(error));
   process.exit(1);
 });
