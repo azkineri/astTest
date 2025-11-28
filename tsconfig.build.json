@@ -6,6 +6,7 @@
         "allowImportingTsExtensions": false
     },
     "include": [
-        "src"
+        "src",
+        "bin"
     ]
 }
